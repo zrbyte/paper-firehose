@@ -313,7 +313,12 @@ def status(config_path: Optional[str] = None) -> Dict[str, Any]:
             'valid': bool(valid),
             'topics': topics,
             'enabled_feeds_count': len(feeds) if isinstance(feeds, dict) else 0,
-            'db_paths': db_cfg,
+            # The paths only: the database section also holds options
+            'db_paths': {
+                key: value for key, value in db_cfg.items()
+                if key in ('path', 'all_feeds_path', 'history_path')
+            },
+            'all_feeds_slim': db_cfg.get('all_feeds_slim') is True,
         })
         return info
     except Exception as e:

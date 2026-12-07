@@ -108,11 +108,18 @@ def _all_feeds_db_stats(db: DatabaseManager) -> Dict[str, Any]:
         latest_seen = _safe_scalar(
             conn, "SELECT MAX(first_seen) FROM feed_entries"
         )
+        # Slim (database.all_feeds_slim): no search index, no summaries
+        search_index = _safe_scalar(
+            conn,
+            "SELECT COUNT(*) FROM sqlite_master "
+            "WHERE name IN ('feed_entries_fts', 'feed_entries_kw')",
+        )
 
     info.update(
         {
             "entry_count": total,
             "latest_first_seen": latest_seen,
+            "slim": search_index == 0,   # None (could not ask) is not "slim"
         }
     )
     return info
@@ -198,6 +205,8 @@ def run(
         click.echo(f"      Size: {size}  |  Modified: {stats['modified_utc']}")
         count = stats.get("entry_count", 0)
         click.echo(f"      Entries: {count}")
+        if stats.get("slim"):
+            click.echo("      Slim: no summaries, no search index (database.all_feeds_slim)")
 
         if "by_status" in stats:
             parts = [
