@@ -7,6 +7,7 @@ Database management for the three-database approach:
 
 import sqlite3
 import os
+import time
 import datetime
 import hashlib
 import json
@@ -23,9 +24,61 @@ from .doi_utils import extract_doi_from_entry
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# The "seen" list (all_feed_entries.db)
+# ---------------------------------------------------------------------------
+# One definition of its table, used when a list is created AND when a list
+# is rebuilt slim (see DatabaseManager._rebuild_all_feeds_slim). ``{name}``
+# is the table's name: ``feed_entries``, or a temporary name during the
+# rebuild.
+_FEED_ENTRIES_TABLE_SQL = '''
+    CREATE TABLE IF NOT EXISTS {name} (
+        entry_id TEXT PRIMARY KEY,
+        feed_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        link TEXT NOT NULL,
+        summary TEXT,
+        authors TEXT,
+        published_date TEXT,
+        first_seen TEXT DEFAULT (datetime('now')),
+        last_seen TEXT DEFAULT (datetime('now')),
+        UNIQUE(feed_name, entry_id)
+    )
+'''
+
+# Its plain indexes. The one on ``title`` is what makes "seen before?"
+# fast (filter_new_titles, and the first_seen lookup in save_feed_entries);
+# without it every lookup is a full table scan.
+_FEED_ENTRIES_INDEX_SQL = (
+    'CREATE INDEX IF NOT EXISTS idx_feed_entries_feed_name ON feed_entries(feed_name)',
+    'CREATE INDEX IF NOT EXISTS idx_feed_entries_first_seen ON feed_entries(first_seen)',
+    'CREATE INDEX IF NOT EXISTS idx_feed_entries_title ON feed_entries(title)',
+)
+
+# Its two full-text search indexes (``query --all-feeds --search`` uses
+# ``_kw``, ``--fuzzy`` uses ``_fts``) and the triggers that keep them in
+# step with the table. A slim list has none of them.
+_FEED_ENTRIES_SEARCH_TABLES = ('feed_entries_fts', 'feed_entries_kw')
+_FEED_ENTRIES_SEARCH_TRIGGERS = tuple(
+    f'{index}{suffix}'
+    for index in _FEED_ENTRIES_SEARCH_TABLES
+    for suffix in ('_ai', '_ad', '_au')
+)
+
+
 class DatabaseManager:
     """Manages the three-database system for feed processing."""
-    
+
+    # Giving the pages a slim list no longer needs back to the disk
+    # (see _give_back_free_pages): pages per step — each step is its own
+    # small transaction —, the most time one open may spend on it, and the
+    # share of free pages above which a later open does it again (a share,
+    # so that the pages the daily prune frees do not set it off every day;
+    # they are reused by the next entries anyway).
+    SLIM_VACUUM_CHUNK_PAGES = 2048
+    SLIM_VACUUM_SECONDS = 60.0
+    SLIM_VACUUM_FREE_SHARE = 0.2
+
     def __init__(self, config: Dict[str, Any]):
         """Resolve database file paths from config and ensure schemas exist."""
         self.config = config
@@ -34,7 +87,13 @@ class DatabaseManager:
             'history': str(resolve_data_file(config['database']['history_path'], ensure_parent=True)),
             'current': str(resolve_data_file(config['database']['path'], ensure_parent=True)),
         }
-        
+        # ``database.all_feeds_slim: true`` keeps the "seen" list slim: only
+        # what "was this entry seen before?" needs — no summaries or authors,
+        # no search indexes (about a tenth of the size). Only a real boolean
+        # true switches it on; anything else (missing, "yes" as text, 1)
+        # keeps the full list, which every older version wrote.
+        self.all_feeds_slim = config['database'].get('all_feeds_slim') is True
+
         self._init_databases()
     
     def _init_databases(self):
@@ -61,6 +120,36 @@ class DatabaseManager:
         conn.execute("PRAGMA page_size = 8192")
 
     @staticmethod
+    def _index_needs_filling(conn: sqlite3.Connection, table: str, index: str) -> bool:
+        """True if *table* has rows and its search index *index* has none.
+
+        Why not ``COUNT(*)`` on the index: these are "external content"
+        indexes (``content='<table>'``), and a query on one reads its rows
+        FROM THE TABLE — so ``SELECT COUNT(*) FROM feed_entries_fts`` gives
+        the table's row count even when the index is empty. (Versions up to
+        0.5.3 compared exactly that, so an index that had been dropped and
+        created again was never filled.) An empty index with live triggers
+        is worse than none: deleting a row the index never saw — the daily
+        prune of old entries does that — fails with "database disk image is
+        malformed".
+
+        What does tell: FTS5 keeps one row per indexed document in its own
+        ``<index>_docsize`` table. Both checks read at most one row.
+        """
+        has_rows = conn.execute(f"SELECT EXISTS(SELECT 1 FROM {table})").fetchone()[0]
+        if not has_rows:
+            return False
+        try:
+            indexed = conn.execute(
+                f"SELECT EXISTS(SELECT 1 FROM {index}_docsize)"
+            ).fetchone()[0]
+        except sqlite3.OperationalError:
+            # No such table: an index made with other options than ours.
+            # Leave it as it is.
+            return False
+        return not indexed
+
+    @staticmethod
     def _create_fts5_trigram(conn: sqlite3.Connection, table: str, columns: list[str]) -> None:
         """Create an FTS5 external-content virtual table with trigram tokenizer.
 
@@ -68,8 +157,10 @@ class DatabaseManager:
         duplicated — only the trigram inverted index is stored.  INSERT /
         DELETE / UPDATE triggers keep the index in sync automatically.
 
-        If the main table already has rows but the FTS index is empty (e.g.
-        after a migration), the index is rebuilt.
+        If the main table has rows but the index is empty (a new index on an
+        existing table — a "seen" list that was slim, a migration that dropped
+        it — or one an older version left empty), the index is filled; see
+        :meth:`_index_needs_filling`.
         """
         fts_table = f"{table}_fts"
         col_list = ", ".join(columns)
@@ -101,15 +192,10 @@ class DatabaseManager:
             END"""
         )
 
-        # Rebuild if main table has rows but FTS is empty (post-migration).
-        cursor = conn.execute(f"SELECT COUNT(*) FROM {table}")
-        main_count = cursor.fetchone()[0]
-        if main_count > 0:
-            cursor = conn.execute(f"SELECT COUNT(*) FROM {fts_table}")
-            fts_count = cursor.fetchone()[0]
-            if fts_count == 0:
-                logger.info("Rebuilding FTS index for %s (%d rows)", table, main_count)
-                conn.execute(f"INSERT INTO {fts_table}({fts_table}) VALUES('rebuild')")
+        # Fill the index if the table has rows the index has never seen.
+        if DatabaseManager._index_needs_filling(conn, table, fts_table):
+            logger.info("Building the search index %s for the rows of %s", fts_table, table)
+            conn.execute(f"INSERT INTO {fts_table}({fts_table}) VALUES('rebuild')")
 
     @staticmethod
     def _create_fts5_keyword(conn: sqlite3.Connection, table: str, columns: list[str]) -> None:
@@ -149,14 +235,10 @@ class DatabaseManager:
             END"""
         )
 
-        cursor = conn.execute(f"SELECT COUNT(*) FROM {table}")
-        main_count = cursor.fetchone()[0]
-        if main_count > 0:
-            cursor = conn.execute(f"SELECT COUNT(*) FROM {kw_table}")
-            kw_count = cursor.fetchone()[0]
-            if kw_count == 0:
-                logger.info("Rebuilding keyword FTS index for %s (%d rows)", table, main_count)
-                conn.execute(f"INSERT INTO {kw_table}({kw_table}) VALUES('rebuild')")
+        # Fill the index if the table has rows the index has never seen.
+        if DatabaseManager._index_needs_filling(conn, table, kw_table):
+            logger.info("Building the search index %s for the rows of %s", kw_table, table)
+            conn.execute(f"INSERT INTO {kw_table}({kw_table}) VALUES('rebuild')")
 
     def _backup_sqlite(self, src_path: str, dest_path: str) -> None:
         """Create a consistent backup copy of a SQLite database.
@@ -238,48 +320,165 @@ class DatabaseManager:
         return backups
     
     def _init_all_feeds_db(self):
-        """Initialize the all RSS entries database."""
+        """Initialize the "seen" list (all_feed_entries.db).
+
+        Full (the default): the table, its plain indexes and two search
+        indexes. Slim (``database.all_feeds_slim: true``): the same table and
+        plain indexes, no search indexes; a full list found here is converted
+        (see :meth:`_make_all_feeds_slim`).
+        """
         conn = sqlite3.connect(self.db_paths['all_feeds'])
-        self._apply_pragmas(conn)
-        cursor = conn.cursor()
+        try:
+            self._apply_pragmas(conn)
+            conn.execute(_FEED_ENTRIES_TABLE_SQL.format(name='feed_entries'))
+            for statement in _FEED_ENTRIES_INDEX_SQL:
+                conn.execute(statement)
+            conn.commit()
 
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS feed_entries (
-                entry_id TEXT PRIMARY KEY,
-                feed_name TEXT NOT NULL,
-                title TEXT NOT NULL,
-                link TEXT NOT NULL,
-                summary TEXT,
-                authors TEXT,
-                published_date TEXT,
-                first_seen TEXT DEFAULT (datetime('now')),
-                last_seen TEXT DEFAULT (datetime('now')),
-                UNIQUE(feed_name, entry_id)
+            if self.all_feeds_slim:
+                self._make_all_feeds_slim(conn)
+            else:
+                if self._all_feeds_was_slim(conn):
+                    # Going back to a full list: the search indexes are made
+                    # and filled now (_index_needs_filling). Rows saved while
+                    # the list was slim have no summary and no authors, so a
+                    # search finds them by their title only.
+                    logger.warning(
+                        "The seen list %s has no search index (it was slim, "
+                        "database.all_feeds_slim); building it now",
+                        self.db_paths['all_feeds'],
+                    )
+                self._create_fts5_trigram(conn, 'feed_entries', ['title', 'summary', 'authors'])
+                self._create_fts5_keyword(conn, 'feed_entries', ['title', 'summary', 'authors'])
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _search_objects(conn: sqlite3.Connection) -> List[str]:
+        """Names of the seen list's search indexes and triggers that exist."""
+        names = _FEED_ENTRIES_SEARCH_TABLES + _FEED_ENTRIES_SEARCH_TRIGGERS
+        placeholders = ','.join('?' * len(names))
+        return [
+            row[0] for row in conn.execute(
+                f"SELECT name FROM sqlite_master WHERE name IN ({placeholders})", names
             )
-        ''')
-        
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_feed_entries_feed_name 
-            ON feed_entries(feed_name)
-        ''')
-        
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_feed_entries_first_seen 
-            ON feed_entries(first_seen)
-        ''')
+        ]
 
-        # Dedup lookups (filter_new_titles / is_new_entry) and the first_seen
-        # COALESCE in save_feed_entries match on title; without this index
-        # every lookup is a full table scan.
-        cursor.execute('''
-            CREATE INDEX IF NOT EXISTS idx_feed_entries_title
-            ON feed_entries(title)
-        ''')
+    def _all_feeds_was_slim(self, conn: sqlite3.Connection) -> bool:
+        """True if the list has rows and none of its search indexes."""
+        has_rows = conn.execute("SELECT EXISTS(SELECT 1 FROM feed_entries)").fetchone()[0]
+        present = self._search_objects(conn)
+        return bool(has_rows) and not any(n in _FEED_ENTRIES_SEARCH_TABLES for n in present)
 
-        self._create_fts5_trigram(conn, 'feed_entries', ['title', 'summary', 'authors'])
-        self._create_fts5_keyword(conn, 'feed_entries', ['title', 'summary', 'authors'])
-        conn.commit()
-        conn.close()
+    def _make_all_feeds_slim(self, conn: sqlite3.Connection) -> None:
+        """Make sure the seen list is slim; convert a full one.
+
+        Decided by the database itself, not by remembering anything: a list
+        that still has any search index or trigger is converted. Once
+        converted, an open does nothing but look at ``sqlite_master`` (and,
+        rarely, give free pages back to the disk).
+        """
+        # Explicit transactions from here on: Python's sqlite3 (3.11) runs
+        # CREATE/DROP outside any transaction unless told otherwise, and the
+        # conversion must be all or nothing.
+        conn.isolation_level = None
+        converted = False
+        if self._search_objects(conn):
+            self._rebuild_all_feeds_slim(conn)
+            converted = True
+        self._give_back_free_pages(conn, converted)
+
+    def _rebuild_all_feeds_slim(self, conn: sqlite3.Connection) -> None:
+        """Convert a full seen list into a slim one, in ONE transaction.
+
+        1. Drop the six triggers, then the two search indexes. (The triggers
+           belong to ``feed_entries`` and would also go with it in step 3;
+           dropped first, nothing can fire into an index that is gone.)
+        2. Copy the rows into a new table with the same definition, keeping
+           every column and every row number except summary and authors,
+           which become empty text. A copy and not an UPDATE: emptying the
+           texts in place leaves each page as full of gaps as before
+           (measured: 30.5 MB of table became 30.2 MB); the copy packs the
+           rows (the largest list on the site: 132 MB → 11 MB).
+        3. Replace the old table by the new one and make its indexes again.
+
+        If anything fails, or the process is killed, nothing has changed:
+        the transaction is rolled back (at the next open, by SQLite, from the
+        journal). While it runs, that journal — next to the list — can be as
+        large as the list itself.
+        """
+        path = self.db_paths['all_feeds']
+        logger.info("Converting the seen list %s into a slim one (database.all_feeds_slim)", path)
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            for name in _FEED_ENTRIES_SEARCH_TRIGGERS:
+                conn.execute(f'DROP TRIGGER IF EXISTS {name}')
+            for name in _FEED_ENTRIES_SEARCH_TABLES:
+                conn.execute(f'DROP TABLE IF EXISTS {name}')
+
+            before = conn.execute('SELECT COUNT(*) FROM feed_entries').fetchone()[0]
+            conn.execute('DROP TABLE IF EXISTS feed_entries_slim_new')
+            conn.execute(_FEED_ENTRIES_TABLE_SQL.format(name='feed_entries_slim_new'))
+            conn.execute(
+                """
+                INSERT INTO feed_entries_slim_new
+                    (rowid, entry_id, feed_name, title, link, summary, authors,
+                     published_date, first_seen, last_seen)
+                SELECT rowid, entry_id, feed_name, title, link, '', '',
+                       published_date, first_seen, last_seen
+                FROM feed_entries ORDER BY rowid
+                """
+            )
+            after = conn.execute('SELECT COUNT(*) FROM feed_entries_slim_new').fetchone()[0]
+            if after != before:
+                raise RuntimeError(f'slim copy of the seen list has {after} rows, not {before}')
+
+            conn.execute('DROP TABLE feed_entries')
+            # Renames the table's own unique indexes along with it
+            conn.execute('ALTER TABLE feed_entries_slim_new RENAME TO feed_entries')
+            for statement in _FEED_ENTRIES_INDEX_SQL:
+                conn.execute(statement)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        logger.info("Seen list %s is slim now (%d entries kept)", path, before)
+
+    def _give_back_free_pages(self, conn: sqlite3.Connection, converted: bool) -> None:
+        """Hand the seen list's unused pages back to the disk.
+
+        Dropping or shrinking tables does not make a SQLite file smaller: the
+        pages go on a free list. ``PRAGMA incremental_vacuum`` moves them to
+        the end of the file and cuts them off — possible only in a database
+        made with ``auto_vacuum = INCREMENTAL`` (2), which this package has
+        asked for since its 0.4 releases. Never a full ``VACUUM``: it builds a
+        complete temporary copy, which may not fit where temporary files go.
+
+        Done right after a conversion, and at a later open when more than
+        ``SLIM_VACUUM_FREE_SHARE`` of the file is free (a conversion whose
+        vacuum was cut short). In steps of ``SLIM_VACUUM_CHUNK_PAGES`` pages,
+        each its own transaction, for at most ``SLIM_VACUUM_SECONDS``.
+        """
+        if conn.execute('PRAGMA auto_vacuum').fetchone()[0] != 2:
+            return
+        free = conn.execute('PRAGMA freelist_count').fetchone()[0]
+        pages = conn.execute('PRAGMA page_count').fetchone()[0]
+        if not free:
+            return
+        if not converted and free <= pages * self.SLIM_VACUUM_FREE_SHARE:
+            return
+        deadline = time.monotonic() + self.SLIM_VACUUM_SECONDS
+        while free and time.monotonic() < deadline:
+            # executescript, not execute: run through execute() the pragma
+            # frees ONE page per call, whatever number it is given (Python's
+            # sqlite3 steps the statement once).
+            conn.executescript(f'PRAGMA incremental_vacuum({self.SLIM_VACUUM_CHUNK_PAGES});')
+            remaining = conn.execute('PRAGMA freelist_count').fetchone()[0]
+            if remaining >= free:
+                break   # no progress: leave it for another time
+            free = remaining
 
     def _init_history_db(self):
         """Initialize the historical matches database.
@@ -551,17 +750,24 @@ class DatabaseManager:
         """Save ``(entry, feed_name, entry_id)`` tuples to all_feed_entries.db.
 
         Uses a single connection and ``executemany``. ``first_seen`` is kept
-        from any earlier row with the same title.
+        from any earlier row with the same title. A slim list
+        (``database.all_feeds_slim``) stores no summary and no authors: empty
+        text, as a full list stores a missing one.
         """
         rows = []
         for entry, feed_name, entry_id in items:
             title = entry.get('title', '').strip()
+            if self.all_feeds_slim:
+                summary, authors = '', ''
+            else:
+                summary = entry.get('summary', entry.get('description', ''))
+                authors = self._extract_authors(entry)
             rows.append((
                 entry_id, feed_name,
                 title,
                 entry.get('link', ''),
-                entry.get('summary', entry.get('description', '')),
-                self._extract_authors(entry),
+                summary,
+                authors,
                 # Ensure published_date is in YYYY-MM-DD format
                 self._format_published_date(entry),
                 title,  # for COALESCE subquery
@@ -1334,6 +1540,24 @@ class DatabaseManager:
 
         with self.get_connection(db_key) as conn:
             cursor = conn.cursor()
+
+            # A search needs its index. A slim seen list
+            # (database.all_feeds_slim) has none: say so, instead of
+            # SQLite's "no such table". Decided from the database itself.
+            needed = ([kw_table] if search else []) + ([fts_table] if fuzzy else [])
+            for index in needed:
+                exists = cursor.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (index,)
+                ).fetchone()
+                if not exists:
+                    option = '--search' if index == kw_table else '--fuzzy'
+                    if db_key == 'all_feeds':
+                        raise ValueError(
+                            f"{option} is not available for --all-feeds here: this seen list "
+                            "is slim (database.all_feeds_slim: true) and keeps no search index. "
+                            "Browse it without the option, or search the history with --history."
+                        )
+                    raise ValueError(f"{option} is not available: the database has no search index")
 
             # Total count (before limit/offset)
             cursor.execute(f"SELECT COUNT(*) FROM {table}{where}", params)

@@ -24,7 +24,9 @@ Within that tree you will find:
 * ``papers.db`` – current pipeline database populated by the ``filter``,
   ``rank``, ``abstracts`` and ``summarize`` commands.
 * ``matched_entries_history.db`` – append-only history of matched entries.
-* ``all_feed_entries.db`` – deduplicated store of every seen RSS item.
+* ``all_feed_entries.db`` – deduplicated store of every seen RSS item. With
+  ``database.all_feeds_slim: true`` it keeps only what deduplication needs
+  (ID, feed, title, link, dates): no summaries, authors or search index.
 
 
 Command Line Interface

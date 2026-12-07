@@ -58,7 +58,7 @@ There are three databases. **Default to the history DB** for all queries unless 
 
 - **History DB** (`--history`): All matched entries across past runs (25k+). Has `rank_score`, `abstract`, `authors`. **Use this as the default** — richest data, broadest matched coverage.
 - **Current DB** (default, no flag): Only today's pipeline run. Small (typically <100 entries). Has `rank_score`, `abstract`, `status`. Use only for "what came in today?" after confirming the pipeline ran.
-- **All-feeds DB** (`--all-feeds`): Every RSS entry ever seen. No `rank_score` or `abstract`. Use as fallback when history DB returns too few results.
+- **All-feeds DB** (`--all-feeds`): Every RSS entry ever seen. No `rank_score` or `abstract`. Use as fallback when history DB returns too few results. If the config sets `database.all_feeds_slim: true` (or `paper-firehose status` says "Slim"), it has no summaries and no search index: `--search` and `--fuzzy` fail there — browse it with `--sort date` instead.
 
 ### Querying
 
@@ -115,7 +115,7 @@ The default search approach is `--search` to cast a wide net + `--rerank` to sco
 
 **When to skip `--rerank`**: For author names, DOIs, or exact title searches where semantic scoring adds no value. Just use `--search "exact term"`.
 
-**Fallback chain**: If history returns 0 or very few results, retry with `--all-feeds` (broader coverage, but no abstracts or rank scores).
+**Fallback chain**: If history returns 0 or very few results, retry with `--all-feeds` (broader coverage, but no abstracts or rank scores; on a slim all-feeds DB there is no search at all — stop at the history).
 
 ## Step 4: Paper-QA summaries
 

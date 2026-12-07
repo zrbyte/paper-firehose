@@ -119,6 +119,7 @@ Commands
 
 - `query [--history | --all-feeds] [--topic TOPIC] [--min-rank FLOAT] [--since DATE] [--until DATE] [--search TEXT] [--fuzzy TEXT] [--rerank QUERY] [--status STATUS] [--has-doi] [--has-abstract] [--sort rank|date|title] [--limit N] [--offset N] [--json] [--count] [--fields FIELDS]`
   - Query any of the three databases for entries. Defaults to `papers.db` (current run); `--history` queries the historical archive, `--all-feeds` queries all RSS entries ever seen.
+  - On a slim all-feeds database (`database.all_feeds_slim: true`) `--search` and `--fuzzy` are not available, and the entries have no summary or authors.
   - `--fuzzy`: Typo-tolerant text search using FTS5 trigram matching (min 3 chars). Searches across title, summary, abstract, and authors. Mutually exclusive with `--search`.
   - `--rerank`: Re-score and re-sort results by semantic similarity to the given query using sentence-transformer embeddings (title + abstract). Adds a `rerank_score` column to output. Can be combined with any filter including `--fuzzy`.
   - Examples:
@@ -223,6 +224,7 @@ Files to edit
 Key config fields
 - `filter.pattern`: This is the regular expression that does the heavy lifting of "casting a wide net" and trying to capture papers from the RSS feeds which are related to your topic of interest. The point of using regular expressions is that they can capture the many ways in which certain terms can be written. For example: the regexp `(scan[a-z]+ tunne[a-z]+ micr[a-z]+)` will match “scanning tunneling microscopy” as well as “scanned tunneling microscopies”, as well as the British and US English spellings of 'tunnelling' and 'tunneling'. The results of the regexp match can then be ranked by similarity to the keyword list under `ranking.query`. It takes a bit of thought to set this up, but it is powerful.
 - `ranking.query`: List of keywords that are used by an embedding model to rank the results. Asking an LLM to generate regex patterns from your keywords might be an easy way to set up `filter.pattern`.
+- `database.all_feeds_slim` (optional, default `false`): keep `all_feed_entries.db` slim. It then holds only what "was this entry seen before?" needs — ID, feed, title, link and dates, without summaries, authors or the two search indexes — about a tenth of the size (an example list: 132 MB → 11 MB). `query --all-feeds` can then browse it but not `--search` or `--fuzzy` it. An existing full database is converted the first time it is opened with the option on (it keeps every entry; the file shrinks right away); removing the option builds the search indexes again (entries saved while slim are then found by title only). Use it where disk space matters more than searching every entry ever fetched; matching is the same either way.
 - `feeds`: mapping of feed keys to `{name, url, enabled}`. Feed keys are referenced in topic files; `name` is stored in DBs and used in HTML.
 - `priority_journals` and `priority_journal_boost`: optional global score boost by feed key.
 - Topic `ranking`: `query`, `model`, optional `negative_queries`, `preferred_authors`, `priority_author_boost`.
@@ -238,7 +240,7 @@ Environment variables
 ## Data & Outputs
 
 Databases (under the data dir unless absolute paths are used)
-- `all_feed_entries.db` (table `feed_entries`): every fetched item for deduplication
+- `all_feed_entries.db` (table `feed_entries`): every fetched item for deduplication (with `database.all_feeds_slim: true` only its ID, feed, title, link and dates)
 - `matched_entries_history.db` (table `matched_entries`): historical archive of matches, optional JSON summaries; (table `syntheses`): the cross-paper syntheses written by `synthesize`
 - `matched_entries_history.recent.db` (table `matched_entries`): recent entries only (default: last 60 days), used for fast initial page loads
 - `papers.db` (table `entries`): current‑run working set with `status`, `rank_score`, `paper_qa_summary`

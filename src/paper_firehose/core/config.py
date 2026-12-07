@@ -89,7 +89,7 @@ def _copy_tree(src: Path, dest: Path) -> bool:
 # Known configuration keys — anything not listed here triggers a warning.
 # Top-level keys map to sets of allowed sub-keys (None = no sub-key check).
 _KNOWN_MAIN_KEYS: Dict[str, Optional[Dict[str, Any]]] = {
-    "database": {"path", "all_feeds_path", "history_path"},
+    "database": {"path", "all_feeds_path", "history_path", "all_feeds_slim"},
     "feeds": None,  # dynamic feed names, each checked separately
     "priority_journals": None,
     "priority_journal_boost": None,
@@ -392,6 +392,11 @@ class ConfigManager:
                 if key not in db_config:
                     logger.error(f"Missing required database path '{key}'")
                     return False
+            # Optional: keep the seen list slim (see DatabaseManager). Only
+            # true or false: a text like "yes" would quietly mean "full".
+            if 'all_feeds_slim' in db_config and not isinstance(db_config['all_feeds_slim'], bool):
+                logger.error("'database.all_feeds_slim' must be true or false")
+                return False
 
             # Validate priority_journals keys and optional boost type
             priority_journals = config.get('priority_journals', [])

@@ -3,6 +3,7 @@ database:
   path: "papers.db" # resolved under the runtime data directory (defaults to ~/.paper_firehose)
   all_feeds_path: "all_feed_entries.db" # all RSS entries for deduplication
   history_path: "matched_entries_history.db" # historical matches across all topics
+  # all_feeds_slim: true # keep all_feed_entries.db small: no summaries, no search index
 
 feeds:
   cond-mat:
