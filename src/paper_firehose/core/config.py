@@ -99,6 +99,7 @@ _KNOWN_MAIN_KEYS: Dict[str, Optional[Dict[str, Any]]] = {
         "top_n_per_topic": None,
         "rank_threshold": None,
         "ranking_negative_penalty": None,
+        "ranking_title_only": None,
         "abstracts": {"mailto", "rps", "max_retries"},
     },
     "email": {
@@ -118,7 +119,7 @@ _KNOWN_TOPIC_KEYS: Dict[str, Optional[Dict[str, Any]]] = {
     "filter": {"pattern", "fields"},
     "ranking": {
         "query", "model", "negative_queries", "preferred_authors",
-        "priority_author_boost", "negative_penalty",
+        "priority_author_boost", "negative_penalty", "title_only",
     },
     "abstract_fetch": {"enabled", "rank_threshold"},
     "paperqa": {
@@ -398,6 +399,13 @@ class ConfigManager:
                 logger.error("'database.all_feeds_slim' must be true or false")
                 return False
 
+            # Optional: rank on the title alone (see commands/rank.py). Only
+            # true or false, as for all_feeds_slim.
+            defaults_cfg = config.get('defaults') or {}
+            if 'ranking_title_only' in defaults_cfg and not isinstance(defaults_cfg['ranking_title_only'], bool):
+                logger.error("'defaults.ranking_title_only' must be true or false")
+                return False
+
             # Validate priority_journals keys and optional boost type
             priority_journals = config.get('priority_journals', [])
             if priority_journals is not None and not isinstance(priority_journals, list):
@@ -463,6 +471,10 @@ class ConfigManager:
                     pab = ranking_cfg.get('priority_author_boost')
                     if pab is not None and not isinstance(pab, (int, float)):
                         logger.error(f"Topic '{topic}' ranking.priority_author_boost must be a number (int/float)")
+                        return False
+                    tonly = ranking_cfg.get('title_only')
+                    if tonly is not None and not isinstance(tonly, bool):
+                        logger.error(f"Topic '{topic}' ranking.title_only must be true or false")
                         return False
             
             logger.info("Configuration validation passed")
