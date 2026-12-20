@@ -62,6 +62,12 @@ ranking:
   # Sentence-Transformers model used for ranking (can be overridden per topic)
   model: "all-MiniLM-L6-v2"
 
+  # Each paper is scored twice: its title, and its title followed by its abstract
+  # (the feed's summary, or the fetched abstract). It keeps the higher score, so
+  # the abstract can lift a paper whose title does not name the topic.
+  # Set to true to rank on the title alone, as earlier versions did.
+  title_only: false
+
 # Abstract fetch configuration
 abstract_fetch:
   enabled: true

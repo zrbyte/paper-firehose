@@ -286,6 +286,63 @@ class TestRankingValidation:
         assert mgr.validate_config() is True
 
 
+class TestTitleOnlyValidation:
+    """ranking.title_only / defaults.ranking_title_only: only true or false.
+
+    A text such as "yes" must be refused, not read: the rank stage would
+    otherwise quietly keep reading the abstract.
+    """
+
+    def _topic(self, line):
+        return f"""
+            name: "test_topic"
+            feeds:
+              - "local_feed"
+            filter:
+              pattern: "graphene"
+              fields: ["title"]
+            ranking:
+              query: "graphene"
+              {line}
+        """
+
+    @pytest.mark.parametrize("line,ok", [
+        ("title_only: true", True),
+        ("title_only: false", True),
+        ('title_only: "yes"', False),
+        ("title_only: 1", False),
+    ])
+    def test_topic_title_only(self, tmp_path, line, ok):
+        with patch.object(core_config, "_copy_tree", return_value=False):
+            path = _write_config(tmp_path, _base_config(), self._topic(line))
+            mgr = ConfigManager(path)
+        assert mgr.validate_config() is ok
+
+    @pytest.mark.parametrize("value,ok", [("true", True), ("false", True), ('"no"', False)])
+    def test_global_ranking_title_only(self, tmp_path, value, ok):
+        config = _base_config() + f"""
+        defaults:
+          ranking_title_only: {value}
+        """
+        with patch.object(core_config, "_copy_tree", return_value=False):
+            path = _write_config(tmp_path, config, _base_topic())
+            mgr = ConfigManager(path)
+        assert mgr.validate_config() is ok
+
+    def test_title_only_is_a_known_key(self, tmp_path):
+        """No 'unknown key' warning for the new settings."""
+        config = _base_config() + """
+        defaults:
+          ranking_title_only: false
+        """
+        with patch.object(core_config, "_copy_tree", return_value=False):
+            path = _write_config(tmp_path, config, self._topic("title_only: false"))
+            mgr = ConfigManager(path)
+        warnings = core_config._check_keys(mgr.load_config(), core_config._KNOWN_MAIN_KEYS, "")
+        warnings += core_config._check_keys(mgr.load_topic_config("test_topic"), core_config._KNOWN_TOPIC_KEYS, "")
+        assert not [w for w in warnings if "title_only" in w]
+
+
 # ---------------------------------------------------------------------------
 # Priority journals validation
 # ---------------------------------------------------------------------------
